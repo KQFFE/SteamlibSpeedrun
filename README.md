@@ -52,8 +52,9 @@ Use the single-dash argument spelling shown above. Do not pass both `-main` and
 4. Looks up the PC platform and downloads Speedrun.com game data, then matches
    games by normalized title (with a fallback that ignores a year in
    parentheses).
-5. Fetches the #1 PC run in each matching game's per-game categories. With
-   `-all`, it also requests each combination of applicable subcategory values.
+5. Fetches each matching game's per-game category leaderboard. With `-all`,
+   it groups leaderboard runs by applicable subcategory values and selects
+   the best PC run in each populated combination.
 6. Writes the records in tab-aligned columns: game, category, time, and runner.
 
 Both modes produce `steam_owned_games.txt`; the records filename depends on
@@ -68,17 +69,28 @@ records file rather than printed as a table in the terminal.
 
 The work is network-bound. The script pauses between successful Speedrun.com
 requests and waits for the server's `Retry-After` value when it receives a
-rate-limit response. Runtime varies with the library size and the number of
-categories and subcategory combinations; `-all` can take substantially longer
-than the default mode.
+rate-limit response. `-all` usually makes one leaderboard request per category
+rather than one per possible subcategory combination. For variables whose
+values do not prevent runs from becoming obsolete, it requests filtered
+leaderboards to avoid missing records. It downloads complete leaderboards, so
+runtime and data usage still vary with the library size and leaderboard sizes.
 
 ## Errors and testing
 
 HTTP errors are raised by the request library. If Steam returns no games, check
 that the Steam ID and API key are correct and that the profile's **Game
 details** privacy setting is Public. Rate limits may cause the script to wait
-before retrying.
+before retrying. If Speedrun.com rejects a value in a filtered subcategory
+request, the script warns and skips it for that category. Other HTTP errors
+stop the run.
 
-This project currently has no automated test suite. A basic check is to run
-the script and confirm that it creates `steam_owned_games.txt` and the
-mode-specific records file.
+Run the focused automated tests with:
+
+```powershell
+python -m unittest test_steamlib_speedruns
+```
+
+They check subcategory grouping and ranking, request counts, filtered
+leaderboards, platform filtering, main-category behavior, and error
+propagation. To check the full workflow, run the script and confirm that it
+creates `steam_owned_games.txt` and the mode-specific records file.

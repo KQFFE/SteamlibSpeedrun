@@ -181,55 +181,111 @@ def build_src_game_index(pc_id=None):
     return exact_index, no_year_index
 
 
-def get_top_pc_run(gid, cat_id, pc_id=None, var_filters=None):
-    """Queries /leaderboards/{game}/category/{category} with optional platform and subcategory variables."""
-    params = {"top": 1, "embed": "players"}
-    if pc_id:
-        params["platform"] = pc_id
-    if var_filters:
-        for var_id, val_id in var_filters:
-            params[f"var-{var_id}"] = val_id
-
-    lb_resp = src_get(
-        f"{SRC_API_BASE}/leaderboards/{gid}/category/{cat_id}",
-        params=params,
-    )
-    lb_data = lb_resp.get("data", {})
-    if not isinstance(lb_data, dict):
-        return None
-
-    runs = lb_data.get("runs", [])
-    if not runs:
-        return None
-
-    player_map = {}
-    for p in lb_data.get("players", {}).get("data", []):
-        if p.get("rel") == "user":
-            player_map[p["id"]] = p.get("names", {}).get("international", "Unknown")
-
-    for entry in runs:
-        if entry.get("place") != 1:
+def get_category_records(gid, category, pc_id=None, sub_vars=None):
+    """Group leaderboard runs, filtering variables that do not preserve old runs."""
+    filtered_vars = [
+        variable for variable in (sub_vars or [])
+        if variable.get("obsoletes") is False
+    ]
+    filter_values = [
+        [(variable["id"], value) for value in variable["values"]["values"]]
+        for variable in filtered_vars
+    ]
+    rejected_values = set()
+    best = {}
+    for filters in itertools.product(*filter_values):
+        if any(pair in rejected_values for pair in filters):
             continue
+        params = {"embed": "players"}
+        if pc_id:
+            params["platform"] = pc_id
+        if not sub_vars:
+            params["top"] = 1
+        for var_id, value_id in filters:
+            params[f"var-{var_id}"] = value_id
 
-        run_obj = entry.get("run", {})
-        if pc_id and run_obj.get("system", {}).get("platform") != pc_id:
+        try:
+            lb_resp = src_get(
+                f"{SRC_API_BASE}/leaderboards/{gid}/category/{category['id']}",
+                params=params,
+            )
+        except requests.exceptions.HTTPError as error:
+            response = error.response
+            if response is not None and response.status_code == 400 and filters:
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = None
+                message = body.get("message", "") if isinstance(body, dict) else ""
+                match = re.match(
+                    r"Invalid value for custom variable (\w+) \(.+?\) given\.",
+                    message,
+                ) if isinstance(message, str) else None
+                rejected = next((pair for pair in filters if match and pair[0] == match.group(1)), None)
+                if rejected:
+                    rejected_values.add(rejected)
+                    print(
+                        f"  Warning: Speedrun.com rejected subcategory value "
+                        f"{rejected[1]} (variable {rejected[0]}) for game "
+                        f"{gid}, category {category['id']}; skipping it."
+                    )
+                    continue
+            raise
+
+        lb_data = lb_resp.get("data", {})
+        if not isinstance(lb_data, dict):
             continue
+        player_map = {}
+        for p in lb_data.get("players", {}).get("data", []):
+            if p.get("rel") == "user":
+                player_map[p["id"]] = p.get("names", {}).get("international", "Unknown")
 
-        primary_time = run_obj.get("times", {}).get("primary_t")
-        if primary_time is None:
-            continue
+        for entry in lb_data.get("runs", []):
+            run_obj = entry.get("run", {})
+            if pc_id and run_obj.get("system", {}).get("platform") != pc_id:
+                continue
+            primary_time = run_obj.get("times", {}).get("primary_t")
+            place = entry.get("place")
+            if primary_time is None or place is None or (not sub_vars and place != 1):
+                continue
 
-        runner_names = []
-        for p_ref in run_obj.get("players", []):
-            if p_ref.get("rel") == "user":
-                runner_names.append(player_map.get(p_ref.get("id"), "Unknown"))
-            elif p_ref.get("rel") == "guest":
-                runner_names.append(p_ref.get("name", "Guest"))
-        runner_str = " & ".join(runner_names) if runner_names else "Unknown Runner"
+            values = run_obj.get("values", {})
+            key = tuple(values.get(variable["id"]) for variable in (sub_vars or []))
+            if sub_vars and any(
+                value not in variable["values"]["values"]
+                for variable, value in zip(sub_vars, key)
+            ):
+                continue
+            if key in best and best[key][0] <= place:
+                continue
 
-        return format_time(primary_time), runner_str
+            runner_names = []
+            for p_ref in run_obj.get("players", []):
+                if p_ref.get("rel") == "user":
+                    runner_names.append(player_map.get(p_ref.get("id"), "Unknown"))
+                elif p_ref.get("rel") == "guest":
+                    runner_names.append(p_ref.get("name", "Guest"))
+            runner_str = " & ".join(runner_names) if runner_names else "Unknown Runner"
+            best[key] = (place, format_time(primary_time), runner_str)
 
-    return None
+    value_order = [
+        {value_id: index for index, value_id in enumerate(variable["values"]["values"])}
+        for variable in (sub_vars or [])
+    ]
+    records = []
+    for key in sorted(best, key=lambda values: tuple(
+        value_order[index][value] for index, value in enumerate(values)
+    )):
+        category_name = category["name"]
+        if sub_vars:
+            labels = [
+                variable["values"]["values"][value].get("label", value)
+                for variable, value in zip(sub_vars, key)
+            ]
+            category_name += f" ({', '.join(labels)})"
+        _, run_time, runner = best[key]
+        records.append((category_name, run_time, runner))
+    return records
 
 
 def main():
@@ -328,77 +384,23 @@ def main():
         all_variables = game_detail.get("variables", {}).get("data", [])
 
         for category in categories:
-            cat_id = category["id"]
-            cat_name = category["name"]
-
-            if mode == "main":
-                # Top-level category record without subcategory splits.
-                result = get_top_pc_run(gid, cat_id, pc_id=pc_id)
-                if result:
-                    run_time, runner_str = result
-                    wr_rows.append(
-                        (official_name, cat_name, run_time, runner_str)
-                    )
-            elif mode == "all":
-                # Include subcategory variables that apply to this category.
+            sub_vars = []
+            if mode == "all":
                 sub_vars = [
                     variable
                     for variable in all_variables
                     if variable.get("is-subcategory") is True
                     and (
                         variable.get("category") is None
-                        or variable.get("category") == cat_id
+                        or variable.get("category") == category["id"]
                     )
                     and variable.get("values", {}).get("values")
                 ]
 
-                if not sub_vars:
-                    result = get_top_pc_run(gid, cat_id, pc_id=pc_id)
-                    if result:
-                        run_time, runner_str = result
-                        wr_rows.append(
-                            (official_name, cat_name, run_time, runner_str)
-                        )
-                else:
-                    # Combine values for subcategories such as Ending x Mode.
-                    var_value_lists = []
-                    for variable in sub_vars:
-                        choices = [
-                            (
-                                variable["id"],
-                                value_id,
-                                value_info.get("label", value_id),
-                            )
-                            for value_id, value_info in (
-                                variable["values"]["values"].items()
-                            )
-                        ]
-                        var_value_lists.append(choices)
-
-                    for combo in itertools.product(*var_value_lists):
-                        var_filters = [
-                            (item[0], item[1]) for item in combo
-                        ]
-                        sub_labels = [item[2] for item in combo]
-                        full_cat_label = (
-                            f"{cat_name} ({', '.join(sub_labels)})"
-                        )
-                        result = get_top_pc_run(
-                            gid,
-                            cat_id,
-                            pc_id=pc_id,
-                            var_filters=var_filters,
-                        )
-                        if result:
-                            run_time, runner_str = result
-                            wr_rows.append(
-                                (
-                                    official_name,
-                                    full_cat_label,
-                                    run_time,
-                                    runner_str,
-                                )
-                            )
+            for cat_name, run_time, runner_str in get_category_records(
+                gid, category, pc_id=pc_id, sub_vars=sub_vars
+            ):
+                wr_rows.append((official_name, cat_name, run_time, runner_str))
 
     # ======================================================================
     # PHASE 3: SAVE TAB-ALIGNED WORLD RECORDS TO DOCUMENT
